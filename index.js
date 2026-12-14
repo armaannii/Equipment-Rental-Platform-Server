@@ -38,6 +38,37 @@ bookingsCol.createIndex({ equipmentId: 1, status: 1 }).catch(() => {});
 
 app.use(express.json({ limit: '12mb' }));
 
+// ---------- helpers ----------
+const DAY = 86400000;
+const normDay = (d) => { const x = new Date(d); x.setUTCHours(0, 0, 0, 0); return x; };
+function rentalUnits(start, end, type) {
+  const days = Math.max(1, Math.ceil((normDay(end) - normDay(start)) / DAY));
+  const units = type === 'Weekly' ? Math.ceil(days / 7) : type === 'Monthly' ? Math.ceil(days / 30) : days;
+  return { days, units };
+}
+function maxReserved(bookings, start, end) {
+  const events = [];
+  for (const b of bookings) {
+    const s = Math.max(new Date(b.startDate).getTime(), start.getTime());
+    const e = Math.min(new Date(b.endDate).getTime(), end.getTime());
+    if (s < e) { events.push([s, b.quantity]); events.push([e, -b.quantity]); }
+  }
+  events.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  let cur = 0, mx = 0;
+  for (const [, d] of events) { cur += d; mx = Math.max(mx, cur); }
+  return mx;
+}
+async function availableQty(equipment, start, end, excludeId) {
+  const now = new Date();
+  const overlapping = await bookingsCol.find({
+    equipmentId: equipment._id,
+    status: { $in: ['confirmed', 'active', 'pending_payment'] },
+    startDate: { $lt: end }, endDate: { $gt: start },
+    ...(excludeId ? { _id: { $ne: new ObjectId(excludeId) } } : {}),
+  }).toArray();
+  const active = overlapping.filter(b => b.status !== 'pending_payment' || !b.expiresAt || new Date(b.expiresAt) > now);
+  return { available: equipment.availableQuantity - maxReserved(active, start, end), reserved: maxReserved(active, start, end) };
+}
 app.get('/', (req, res) => res.json({ name: 'Equipment Rental Platform API', status: 'ok' }));
 
 // ---------- start (skip listen when imported by Vercel) ----------
