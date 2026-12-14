@@ -130,6 +130,20 @@ app.patch('/users/:id/role', verifyToken, verifyAdmin, async (req, res) => {
   r.matchedCount ? res.json({ success: true }) : err(res, 404, 'User not found');
 });
 
+// ---------- image upload (ImageBB, key stays on server) ----------
+app.post('/uploads/image', verifyToken, async (req, res) => {
+  const { imageBase64, name } = req.body;
+  if (!imageBase64) return err(res, 400, 'imageBase64 required');
+  if (!process.env.IMGBB_API_KEY) return err(res, 503, 'Image upload not configured (set IMGBB_API_KEY on server); paste an image URL instead');
+  try {
+    const fd = new FormData(); fd.append('image', imageBase64.replace(/^data:image\/\w+;base64,/, '')); if (name) fd.append('name', name);
+    const r = await fetch(`https://api.imgbb.com/1/upload?key=${process.env.IMGBB_API_KEY}`, { method: 'POST', body: fd });
+    const j = await r.json();
+    if (!j.success) return err(res, 502, 'Image upload failed');
+    res.json({ url: j.data.url, displayUrl: j.data.display_url });
+  } catch { err(res, 502, 'Image upload failed'); }
+});
+
 app.get('/', (req, res) => res.json({ name: 'Equipment Rental Platform API', status: 'ok' }));
 app.use((req, res) => err(res, 404, 'Route not found'));
 
