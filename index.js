@@ -195,6 +195,45 @@ app.get('/equipment/:id', async (req, res) => {
   const owner = await usersCol.findOne({ $or: [{ _id: item.ownerId }, { _id: validId(item.ownerId) ? new ObjectId(item.ownerId) : item.ownerId }, { email: item.ownerEmail }] }, { projection: { name: 1, email: 1, image: 1 } }).catch(() => null);
   res.json({ ...item, owner });
 });
+const IMPORTANT = ['name', 'category', 'rentalPrice', 'rentalType', 'availableQuantity'];
+app.post('/equipment', verifyToken, verifyOwner, async (req, res) => {
+  const data = sanitizeEquipment(req.body);
+  const v = validateEquipment(data); if (v) return err(res, 400, v);
+  const doc = { ...data, ownerId: req.authUser.id, ownerEmail: req.authUser.email, ownerName: req.authUser.name, approvalStatus: 'pending', createdAt: new Date(), updatedAt: new Date() };
+  const r = await equipmentCol.insertOne(doc);
+  res.status(201).json({ ...doc, _id: r.insertedId });
+});
+async function updateEquipment(req, res) {
+  if (!validId(req.params.id)) return err(res, 404, 'Equipment not found');
+  const existing = await equipmentCol.findOne({ _id: new ObjectId(req.params.id) });
+  if (!existing) return err(res, 404, 'Equipment not found');
+  const isAdmin = req.authUser.role === 'admin';
+  if (!isAdmin && existing.ownerId !== req.authUser.id) return err(res, 403, 'You can only update your own equipment');
+  const data = sanitizeEquipment(req.body);
+  delete data.approvalStatus; delete data.ownerId;
+  const v = validateEquipment(data, true); if (v) return err(res, 400, v);
+  if (!isAdmin && existing.approvalStatus === 'approved' && IMPORTANT.some(k => data[k] !== undefined && String(data[k]) !== String(existing[k]))) data.approvalStatus = 'pending';
+  data.updatedAt = new Date();
+  await equipmentCol.updateOne({ _id: existing._id }, { $set: data });
+  res.json({ success: true, ...data });
+}
+app.patch('/equipment/:id', verifyToken, requireRole('owner', 'admin'), updateEquipment);
+app.delete('/equipment/:id', verifyToken, requireRole('owner', 'admin'), async (req, res) => {
+  if (!validId(req.params.id)) return err(res, 404, 'Equipment not found');
+  const existing = await equipmentCol.findOne({ _id: new ObjectId(req.params.id) });
+  if (!existing) return err(res, 404, 'Equipment not found');
+  if (req.authUser.role !== 'admin' && existing.ownerId !== req.authUser.id) return err(res, 403, 'Forbidden');
+  await equipmentCol.deleteOne({ _id: existing._id });
+  res.json({ success: true });
+});
+const approveHandler = (status) => async (req, res) => {
+  if (!validId(req.params.id)) return err(res, 404, 'Equipment not found');
+  const r = await equipmentCol.updateOne({ _id: new ObjectId(req.params.id) }, { $set: { approvalStatus: status, updatedAt: new Date() } });
+  r.matchedCount ? res.json({ success: true, approvalStatus: status }) : err(res, 404, 'Equipment not found');
+};
+app.patch('/equipment/:id/approve', verifyToken, verifyAdmin, approveHandler('approved'));
+app.patch('/equipment/:id/reject', verifyToken, verifyAdmin, approveHandler('rejected'));
+
 app.get('/', (req, res) => res.json({ name: 'Equipment Rental Platform API', status: 'ok' }));
 app.use((req, res) => err(res, 404, 'Route not found'));
 
