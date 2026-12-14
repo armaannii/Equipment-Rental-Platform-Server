@@ -426,6 +426,11 @@ app.get('/health', (req, res) => res.json({ status: 'ok', uptime: process.uptime
 app.get('/', (req, res) => res.json({ name: 'Equipment Rental Platform API', status: 'ok' }));
 app.use((req, res) => err(res, 404, 'Route not found'));
 
+// ---------- legacy event endpoints (preserved) ----------
+app.get('/event-info', async (req, res) => res.send(await eventInfo.find({}).toArray()));
+app.get('/event-info/:eventId', async (req, res) => { if (!validId(req.params.eventId)) return err(res, 404, 'Event not found'); res.send(await eventInfo.findOne({ _id: new ObjectId(req.params.eventId) })); });
+app.post('/event-info', verifyToken, async (req, res) => res.send(await eventInfo.insertOne(req.body)));
+
 // ---------- start (skip listen when imported by Vercel) ----------
 const isMain = process.argv[1] && import.meta.url.endsWith(process.argv[1].split('/').pop()) ;
 if (process.env.VERCEL !== '1') app.listen(port, () => console.log(`Server running on port ${port}`));
