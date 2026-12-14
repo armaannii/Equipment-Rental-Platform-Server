@@ -254,6 +254,111 @@ app.delete('/favorites/:equipmentId', verifyToken, verifyCustomer, async (req, r
   r.deletedCount ? res.json({ success: true }) : err(res, 404, 'Favorite not found');
 });
 
+// ---------- bookings + payments ----------
+app.get('/equipment/:id/availability', async (req, res) => {
+  const { startDate, endDate } = req.query;
+  if (!validId(req.params.id) || !startDate || !endDate) return err(res, 400, 'Invalid availability query');
+  const eq = await equipmentCol.findOne({ _id: new ObjectId(req.params.id) });
+  if (!eq) return err(res, 404, 'Equipment not found');
+  await expireStale();
+  const { available } = await availableQty(eq, normDay(startDate), normDay(endDate));
+  res.json({ availableQuantity: Math.max(0, available), totalQuantity: eq.availableQuantity });
+});
+async function expireStale() {
+  await bookingsCol.updateMany({ status: 'pending_payment', expiresAt: { $lt: new Date() } }, { $set: { status: 'expired', updatedAt: new Date() } }).catch(() => {});
+}
+app.post('/bookings', verifyToken, verifyCustomer, async (req, res) => {
+  const { equipmentId, startDate, endDate, quantity, contactNumber, deliveryAddress, notes } = req.body;
+  if (!validId(equipmentId)) return err(res, 400, 'Invalid equipment id');
+  if (!startDate || !endDate || !contactNumber || !deliveryAddress) return err(res, 400, 'All required fields must be provided');
+  const start = normDay(startDate), end = normDay(endDate), qty = parseInt(quantity);
+  if (isNaN(qty) || qty < 1) return err(res, 400, 'Quantity must be a positive number');
+  if (start < normDay(new Date())) return err(res, 400, 'Start date cannot be in the past');
+  if (end <= start) return err(res, 400, 'End date must be after start date');
+  const eq = await equipmentCol.findOne({ _id: new ObjectId(equipmentId) });
+  if (!eq || eq.approvalStatus !== 'approved') return err(res, 400, 'Equipment is not available for booking');
+  await expireStale();
+  const { available } = await availableQty(eq, start, end);
+  if (qty > available) return err(res, 409, `Only ${Math.max(0, available)} unit(s) available for the selected dates`);
+  const { days, units } = rentalUnits(start, end, eq.rentalType);
+  const totalAmount = Math.round(eq.rentalPrice * units * qty * 100) / 100;
+  const doc = {
+    equipmentId: eq._id, equipmentName: eq.name, ownerId: eq.ownerId, ownerEmail: eq.ownerEmail,
+    customerId: req.authUser.id, customerEmail: req.authUser.email, customerName: req.authUser.name,
+    startDate: start, endDate: end, rentalDays: days, rentalUnits: units, rentalType: eq.rentalType,
+    rentalPrice: eq.rentalPrice, quantity: qty, contactNumber, deliveryAddress, notes: notes || '',
+    totalAmount, paymentStatus: 'unpaid', status: 'pending_payment',
+    expiresAt: new Date(Date.now() + 30 * 60 * 1000), createdAt: new Date(), updatedAt: new Date(),
+  };
+  // Atomic-ish reservation: prefer transaction (Atlas/replica set); fall back to re-validation after insert.
+  let insertedId, usedTx = false;
+  try {
+    const session = client.startSession();
+    await session.withTransaction(async () => {
+      const fresh = await equipmentCol.findOne({ _id: eq._id }, { session });
+      const { available: av2 } = await availableQty(fresh, start, end);
+      if (qty > av2) throw new Error('INSUFFICIENT');
+      const r = await bookingsCol.insertOne(doc, { session }); insertedId = r.insertedId;
+    });
+    await session.endSession(); usedTx = true;
+  } catch (e) {
+    if (e.message === 'INSUFFICIENT') return err(res, 409, 'Insufficient inventory for the selected dates');
+    // Standalone MongoDB: insert then re-check; roll back if overbooked.
+    const r = await bookingsCol.insertOne(doc); insertedId = r.insertedId;
+    const { available: av3 } = await availableQty(eq, start, end, insertedId.toString());
+    const ownIncluded = await availableQty(eq, start, end);
+    if (ownIncluded.available < 0) { await bookingsCol.deleteOne({ _id: insertedId }); return err(res, 409, 'Insufficient inventory (concurrent booking)'); }
+    void av3;
+  }
+  if (!stripe) { await bookingsCol.deleteOne({ _id: insertedId }); return err(res, 503, 'Stripe is not configured on the server'); }
+  try {
+    const session = await stripe.checkout.sessions.create({
+      mode: 'payment', success_url: `${CLIENT_URL}/payment-success?session_id={CHECKOUT_SESSION_ID}`, cancel_url: `${CLIENT_URL}/payment-cancelled?bookingId=${insertedId}`,
+      line_items: [{ price_data: { currency: 'usd', product_data: { name: `${eq.name} (${qty} × ${eq.rentalType})` }, unit_amount: Math.round(totalAmount * 100) }, quantity: 1 }],
+      metadata: { bookingId: insertedId.toString(), customerId: req.authUser.id },
+      expires_at: Math.floor(Date.now() / 1000) + 30 * 60,
+    });
+    await bookingsCol.updateOne({ _id: insertedId }, { $set: { stripeCheckoutSessionId: session.id } });
+    res.status(201).json({ bookingId: insertedId, url: session.url, totalAmount, rentalDays: days, rentalUnits: units, reservationStrategy: usedTx ? 'transaction' : 'revalidate-after-insert' });
+  } catch (e) { await bookingsCol.deleteOne({ _id: insertedId }); console.error(e); err(res, 502, 'Could not create Stripe Checkout session'); }
+});
+app.get('/bookings/my', verifyToken, verifyCustomer, async (req, res) => res.json(await bookingsCol.find({ customerId: req.authUser.id }).sort({ createdAt: -1 }).toArray()));
+app.get('/bookings/owner', verifyToken, verifyOwner, async (req, res) => res.json(await bookingsCol.find({ ownerId: req.authUser.id }).sort({ createdAt: -1 }).toArray()));
+app.get('/bookings/admin', verifyToken, verifyAdmin, async (req, res) => res.json(await bookingsCol.find({}).sort({ createdAt: -1 }).toArray()));
+app.get('/bookings/:id', verifyToken, async (req, res) => {
+  if (!validId(req.params.id)) return err(res, 404, 'Booking not found');
+  const b = await bookingsCol.findOne({ _id: new ObjectId(req.params.id) });
+  if (!b) return err(res, 404, 'Booking not found');
+  const allowed = req.authUser.role === 'admin' || b.customerId === req.authUser.id || b.ownerId === req.authUser.id;
+  if (!allowed) return err(res, 403, 'Forbidden');
+  res.json(b);
+});
+const TRANSITIONS = { confirmed: ['active', 'cancelled', 'completed'], active: ['completed', 'cancelled'], pending_payment: ['cancelled'], completed: [], cancelled: [], expired: [] };
+app.patch('/bookings/:id/status', verifyToken, async (req, res) => {
+  if (!validId(req.params.id)) return err(res, 404, 'Booking not found');
+  const b = await bookingsCol.findOne({ _id: new ObjectId(req.params.id) });
+  if (!b) return err(res, 404, 'Booking not found');
+  const to = req.body.status;
+  const isCustomer = b.customerId === req.authUser.id, isOwner = b.ownerId === req.authUser.id, isAdmin = req.authUser.role === 'admin';
+  if (!(isCustomer || isOwner || isAdmin)) return err(res, 403, 'Forbidden');
+  if (isCustomer && !isAdmin && to !== 'cancelled') return err(res, 403, 'Customers can only cancel bookings');
+  if (isOwner && !isAdmin && !['active', 'completed'].includes(to)) return err(res, 403, 'Owners can only start/complete rentals');
+  if (!TRANSITIONS[b.status]?.includes(to)) return err(res, 400, `Cannot move ${b.status} -> ${to}`);
+  const set = { status: to, updatedAt: new Date() };
+  if (to === 'cancelled' && b.status === 'pending_payment') set.paymentStatus = 'failed';
+  await bookingsCol.updateOne({ _id: b._id }, { $set: set });
+  res.json({ success: true, status: to });
+});
+app.get('/payments', verifyToken, verifyCustomer, async (req, res) => res.json(await paymentsCol.find({ customerId: req.authUser.id }).sort({ createdAt: -1 }).toArray()));
+app.get('/payments/admin', verifyToken, verifyAdmin, async (req, res) => res.json(await paymentsCol.find({}).sort({ createdAt: -1 }).toArray()));
+app.get('/payments/booking/:bookingId', verifyToken, async (req, res) => {
+  if (!validId(req.params.bookingId)) return err(res, 404, 'Not found');
+  const b = await bookingsCol.findOne({ _id: new ObjectId(req.params.bookingId) });
+  if (!b || !(req.authUser.role === 'admin' || b.customerId === req.authUser.id || b.ownerId === req.authUser.id)) return err(res, 403, 'Forbidden');
+  const p = await paymentsCol.findOne({ bookingId: b._id });
+  res.json({ booking: b, payment: p });
+});
+
 app.get('/', (req, res) => res.json({ name: 'Equipment Rental Platform API', status: 'ok' }));
 app.use((req, res) => err(res, 404, 'Route not found'));
 
