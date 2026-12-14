@@ -144,6 +144,57 @@ app.post('/uploads/image', verifyToken, async (req, res) => {
   } catch { err(res, 502, 'Image upload failed'); }
 });
 
+// ---------- equipment ----------
+const CATEGORIES = ['Construction Equipment', 'Photography Equipment', 'Vehicles & Transportation', 'Agriculture Equipment', 'Electronics', 'Event Equipment'];
+const RENTAL_TYPES = ['Daily', 'Weekly', 'Monthly'];
+function sanitizeEquipment(body, base = {}) {
+  const out = { ...base };
+  const str = ['name', 'description', 'category', 'location', 'rentalType', 'condition', 'brand', 'model', 'image', 'terms'];
+  for (const k of str) if (body[k] !== undefined) out[k] = String(body[k]).trim();
+  if (body.rentalPrice !== undefined) out.rentalPrice = Number(body.rentalPrice);
+  if (body.availableQuantity !== undefined) out.availableQuantity = Math.max(0, parseInt(body.availableQuantity) || 0);
+  return out;
+}
+function validateEquipment(e, partial = false) {
+  if (!partial || e.name !== undefined) if (!e.name) return 'Equipment name is required';
+  if (!partial || e.rentalPrice !== undefined) if (!(e.rentalPrice > 0)) return 'Valid rental price is required';
+  if (e.category && !CATEGORIES.includes(e.category)) return 'Invalid category';
+  if (e.rentalType && !RENTAL_TYPES.includes(e.rentalType)) return 'Invalid rental type';
+  return null;
+}
+app.get('/equipment', async (req, res) => {
+  const { search = '', category, rentalType, availability, minPrice, maxPrice, sort = 'recent', page = 1, limit = 9 } = req.query;
+  const q = { approvalStatus: 'approved' };
+  if (search) q.$or = [{ name: { $regex: search, $options: 'i' } }, { location: { $regex: search, $options: 'i' } }];
+  if (category) q.category = category;
+  if (rentalType) q.rentalType = rentalType;
+  if (availability === 'available') q.availableQuantity = { $gt: 0 };
+  if (minPrice || maxPrice) q.rentalPrice = { ...(minPrice ? { $gte: Number(minPrice) } : {}), ...(maxPrice ? { $lte: Number(maxPrice) } : {}) };
+  const sortObj = sort === 'price-asc' ? { rentalPrice: 1 } : sort === 'price-desc' ? { rentalPrice: -1 } : { createdAt: -1 };
+  const lim = Math.min(50, Number(limit) || 9), pg = Math.max(1, Number(page) || 1);
+  const [items, total] = await Promise.all([equipmentCol.find(q).sort(sortObj).skip((pg - 1) * lim).limit(lim).toArray(), equipmentCol.countDocuments(q)]);
+  res.json({ items, total, page: pg, totalPages: Math.max(1, Math.ceil(total / lim)) });
+});
+app.get('/equipment/featured', async (req, res) => res.json(await equipmentCol.find({ approvalStatus: 'approved' }).sort({ createdAt: -1 }).limit(6).toArray()));
+app.get('/equipment/recent', async (req, res) => res.json(await equipmentCol.find({ approvalStatus: 'approved' }).sort({ createdAt: -1 }).limit(6).toArray()));
+app.get('/equipment/pending', verifyToken, verifyAdmin, async (req, res) => res.json(await equipmentCol.find({ approvalStatus: 'pending' }).sort({ createdAt: -1 }).toArray()));
+app.get('/equipment/all', verifyToken, verifyAdmin, async (req, res) => res.json(await equipmentCol.find({}).sort({ createdAt: -1 }).toArray()));
+app.get('/equipment/mine', verifyToken, verifyOwner, async (req, res) => res.json(await equipmentCol.find({ ownerId: req.authUser.id }).sort({ createdAt: -1 }).toArray()));
+app.get('/equipment/:id', async (req, res) => {
+  if (!validId(req.params.id)) return err(res, 404, 'Equipment not found');
+  const item = await equipmentCol.findOne({ _id: new ObjectId(req.params.id) });
+  if (!item) return err(res, 404, 'Equipment not found');
+  if (item.approvalStatus !== 'approved') {
+    const auth = req.headers.authorization?.startsWith('Bearer ');
+    if (!auth) return err(res, 403, 'Equipment is not publicly available');
+    try { const { payload } = await jwtVerify(req.headers.authorization.split(' ')[1], jwks()); const u = await findUser(payload);
+      const role = ROLES.includes(u?.role) ? u.role : 'customer';
+      if (!(role === 'admin' || item.ownerId === (u?._id?.toString() || payload.sub))) return err(res, 403, 'Equipment is not publicly available');
+    } catch { return err(res, 403, 'Equipment is not publicly available'); }
+  }
+  const owner = await usersCol.findOne({ $or: [{ _id: item.ownerId }, { _id: validId(item.ownerId) ? new ObjectId(item.ownerId) : item.ownerId }, { email: item.ownerEmail }] }, { projection: { name: 1, email: 1, image: 1 } }).catch(() => null);
+  res.json({ ...item, owner });
+});
 app.get('/', (req, res) => res.json({ name: 'Equipment Rental Platform API', status: 'ok' }));
 app.use((req, res) => err(res, 404, 'Route not found'));
 
