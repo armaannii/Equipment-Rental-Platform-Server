@@ -103,6 +103,33 @@ export const verifyAdmin = requireRole('admin');
 const err = (res, code, m) => res.status(code).json({ message: m });
 const validId = (id) => ObjectId.isValid(id);
 
+// ---------- users ----------
+app.get('/users/me', verifyToken, (req, res) => res.json(req.authUser));
+app.patch('/users/me', verifyToken, async (req, res) => {
+  const { name, image, phone, address } = req.body;
+  const set = {}; if (name) set.name = name; if (image !== undefined) set.image = image;
+  if (phone !== undefined) set.phone = phone; if (address !== undefined) set.address = address;
+  const u = await usersCol.findOneAndUpdate({ email: req.authUser.email }, { $set: set }, { returnDocument: 'after' });
+  res.json(u || req.authUser);
+});
+app.post('/users/sync-role', verifyToken, async (req, res) => {
+  const role = req.body.role;
+  if (!['customer', 'owner'].includes(role)) return err(res, 400, 'Role must be customer or owner');
+  if (req.authUser.role === 'admin') return res.json(req.authUser);
+  await usersCol.updateOne({ email: req.authUser.email }, { $set: { role } });
+  res.json({ ...req.authUser, role });
+});
+app.get('/users', verifyToken, verifyAdmin, async (req, res) => {
+  const users = await usersCol.find({}, { projection: { hashedPassword: 0, password: 0 } }).sort({ createdAt: -1 }).toArray();
+  res.json(users.map(u => ({ ...u, role: ROLES.includes(u.role) ? u.role : 'customer' })));
+});
+app.patch('/users/:id/role', verifyToken, verifyAdmin, async (req, res) => {
+  if (!validId(req.params.id) || !ROLES.includes(req.body.role)) return err(res, 400, 'Invalid id or role');
+  if (req.params.id === req.authUser.id && req.body.role !== 'admin') return err(res, 400, 'You cannot demote yourself');
+  const r = await usersCol.updateOne({ _id: new ObjectId(req.params.id) }, { $set: { role: req.body.role } });
+  r.matchedCount ? res.json({ success: true }) : err(res, 404, 'User not found');
+});
+
 app.get('/', (req, res) => res.json({ name: 'Equipment Rental Platform API', status: 'ok' }));
 app.use((req, res) => err(res, 404, 'Route not found'));
 
