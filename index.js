@@ -384,6 +384,44 @@ app.get('/payments/booking/:bookingId', verifyToken, async (req, res) => {
   res.json({ booking: b, payment: p });
 });
 
+// ---------- analytics ----------
+function monthlySeries(rows, dateField = 'createdAt') {
+  const now = new Date(); const out = [];
+  for (let i = 5; i >= 0; i--) {
+    const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - i, 1));
+    const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+    const inMonth = rows.filter(r => { const x = new Date(r[dateField]); return x.getUTCFullYear() === d.getUTCFullYear() && x.getUTCMonth() === d.getUTCMonth(); });
+    out.push({ month: ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][d.getUTCMonth()], key, bookings: inMonth.length, revenue: Math.round(inMonth.reduce((s, r) => s + (r.paymentStatus === 'paid' ? Number(r.totalAmount || 0) : 0), 0) * 100) / 100 });
+  }
+  return out;
+}
+const paidFilter = { paymentStatus: 'paid' };
+app.get('/analytics/admin', verifyToken, verifyAdmin, async (req, res) => {
+  const [totalUsers, totalEquipment, totalBookings, pendingApprovals, completedRentals, activeRentals, allBookings, paidAgg] = await Promise.all([
+    usersCol.countDocuments(), equipmentCol.countDocuments(), bookingsCol.countDocuments(),
+    equipmentCol.countDocuments({ approvalStatus: 'pending' }), bookingsCol.countDocuments({ status: 'completed' }),
+    bookingsCol.countDocuments({ status: 'active' }), bookingsCol.find({}).toArray(),
+    bookingsCol.aggregate([{ $match: paidFilter }, { $group: { _id: null, total: { $sum: '$totalAmount' } } }]).toArray(),
+  ]);
+  res.json({ totalUsers, totalEquipment, totalBookings, pendingApprovals, completedRentals, activeRentals, totalRevenue: Math.round((paidAgg[0]?.total || 0) * 100) / 100, monthly: monthlySeries(allBookings) });
+});
+app.get('/analytics/owner', verifyToken, verifyOwner, async (req, res) => {
+  const eqFilter = { ownerId: req.authUser.id }, bkFilter = { ownerId: req.authUser.id };
+  const [listings, approved, pending, rejected, bookings, paidAgg] = await Promise.all([
+    equipmentCol.countDocuments(eqFilter), equipmentCol.countDocuments({ ...eqFilter, approvalStatus: 'approved' }),
+    equipmentCol.countDocuments({ ...eqFilter, approvalStatus: 'pending' }), equipmentCol.countDocuments({ ...eqFilter, approvalStatus: 'rejected' }),
+    bookingsCol.find(bkFilter).toArray(), bookingsCol.aggregate([{ $match: { ...bkFilter, ...paidFilter } }, { $group: { _id: null, total: { $sum: '$totalAmount' } } }]).toArray(),
+  ]);
+  const now = new Date();
+  const monthlyEarnings = bookings.filter(b => b.paymentStatus === 'paid' && new Date(b.createdAt).getUTCMonth() === now.getUTCMonth() && new Date(b.createdAt).getUTCFullYear() === now.getUTCFullYear()).reduce((s, b) => s + Number(b.totalAmount || 0), 0);
+  res.json({ totalListings: listings, approved, pending, rejected, totalBookings: bookings.length, pendingRentals: bookings.filter(b => b.status === 'pending_payment').length, activeRentals: bookings.filter(b => b.status === 'active').length, completedRentals: bookings.filter(b => b.status === 'completed').length, totalEarnings: Math.round((paidAgg[0]?.total || 0) * 100) / 100, monthlyEarnings: Math.round(monthlyEarnings * 100) / 100, monthly: monthlySeries(bookings) });
+});
+app.get('/analytics/customer', verifyToken, verifyCustomer, async (req, res) => {
+  const bookings = await bookingsCol.find({ customerId: req.authUser.id }).toArray();
+  const favs = await favoritesCol.countDocuments({ userId: req.authUser.id });
+  res.json({ totalRentals: bookings.length, activeRentals: bookings.filter(b => ['confirmed', 'active'].includes(b.status)).length, completedRentals: bookings.filter(b => b.status === 'completed').length, totalSpent: Math.round(bookings.filter(b => b.paymentStatus === 'paid').reduce((s, b) => s + Number(b.totalAmount || 0), 0) * 100) / 100, favorites: favs, monthly: monthlySeries(bookings) });
+});
+
 app.get('/', (req, res) => res.json({ name: 'Equipment Rental Platform API', status: 'ok' }));
 app.use((req, res) => err(res, 404, 'Route not found'));
 
