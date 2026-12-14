@@ -234,6 +234,26 @@ const approveHandler = (status) => async (req, res) => {
 app.patch('/equipment/:id/approve', verifyToken, verifyAdmin, approveHandler('approved'));
 app.patch('/equipment/:id/reject', verifyToken, verifyAdmin, approveHandler('rejected'));
 
+// ---------- favorites ----------
+app.get('/favorites', verifyToken, verifyCustomer, async (req, res) => {
+  const favs = await favoritesCol.find({ userId: req.authUser.id }).toArray();
+  const items = await Promise.all(favs.map(async f => ({ ...f, equipment: await equipmentCol.findOne({ _id: f.equipmentId }) })));
+  res.json(items.filter(i => i.equipment));
+});
+app.post('/favorites', verifyToken, verifyCustomer, async (req, res) => {
+  const { equipmentId } = req.body;
+  if (!validId(equipmentId)) return err(res, 400, 'Invalid equipment id');
+  const eq = await equipmentCol.findOne({ _id: new ObjectId(equipmentId), approvalStatus: 'approved' });
+  if (!eq) return err(res, 404, 'Approved equipment not found');
+  try { const r = await favoritesCol.insertOne({ userId: req.authUser.id, userEmail: req.authUser.email, equipmentId: eq._id, createdAt: new Date() }); res.status(201).json({ _id: r.insertedId }); }
+  catch { err(res, 409, 'Already in favorites'); }
+});
+app.delete('/favorites/:equipmentId', verifyToken, verifyCustomer, async (req, res) => {
+  if (!validId(req.params.equipmentId)) return err(res, 400, 'Invalid id');
+  const r = await favoritesCol.deleteOne({ userId: req.authUser.id, equipmentId: new ObjectId(req.params.equipmentId) });
+  r.deletedCount ? res.json({ success: true }) : err(res, 404, 'Favorite not found');
+});
+
 app.get('/', (req, res) => res.json({ name: 'Equipment Rental Platform API', status: 'ok' }));
 app.use((req, res) => err(res, 404, 'Route not found'));
 
