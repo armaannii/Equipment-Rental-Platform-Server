@@ -422,6 +422,7 @@ app.get('/analytics/customer', verifyToken, verifyCustomer, async (req, res) => 
   res.json({ totalRentals: bookings.length, activeRentals: bookings.filter(b => ['confirmed', 'active'].includes(b.status)).length, completedRentals: bookings.filter(b => b.status === 'completed').length, totalSpent: Math.round(bookings.filter(b => b.paymentStatus === 'paid').reduce((s, b) => s + Number(b.totalAmount || 0), 0) * 100) / 100, favorites: favs, monthly: monthlySeries(bookings) });
 });
 
+app.get('/health', (req, res) => res.json({ status: 'ok', uptime: process.uptime(), timestamp: new Date().toISOString() }));
 app.get('/', (req, res) => res.json({ name: 'Equipment Rental Platform API', status: 'ok' }));
 app.use((req, res) => err(res, 404, 'Route not found'));
 
