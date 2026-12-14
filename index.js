@@ -36,6 +36,31 @@ paymentsCol.createIndex({ checkoutSessionId: 1 }, { unique: true, sparse: true }
 processedCol.createIndex({ eventId: 1 }, { unique: true }).catch(() => {});
 bookingsCol.createIndex({ equipmentId: 1, status: 1 }).catch(() => {});
 
+// Stripe webhook MUST be registered before express.json() for raw-body signature check.
+app.post('/payments/webhook', express.raw({ type: 'application/json' }), async (req, res) => {
+  if (!stripe || !process.env.STRIPE_WEBHOOK_SECRET) return res.status(503).json({ message: 'Stripe webhook not configured' });
+  let event;
+  try { event = stripe.webhooks.constructEvent(req.body, req.headers['stripe-signature'], process.env.STRIPE_WEBHOOK_SECRET); }
+  catch (e) { return res.status(400).json({ message: 'Invalid signature' }); }
+  try {
+    const dup = await processedCol.findOne({ eventId: event.id });
+    if (dup) return res.json({ received: true, duplicate: true });
+    await processedCol.insertOne({ eventId: event.id, type: event.type, createdAt: new Date() }).catch(() => {});
+    const s = event.data.object;
+    const bookingId = s.metadata?.bookingId;
+    if (!bookingId || !ObjectId.isValid(bookingId)) return res.json({ received: true });
+    const booking = await bookingsCol.findOne({ _id: new ObjectId(bookingId) });
+    if (!booking) return res.json({ received: true });
+    if (event.type === 'checkout.session.completed' && s.payment_status === 'paid') {
+      const existing = await paymentsCol.findOne({ checkoutSessionId: s.id });
+      if (!existing) await paymentsCol.insertOne({ bookingId: booking._id, customerId: booking.customerId, customerEmail: booking.customerEmail, equipmentId: booking.equipmentId, equipmentName: booking.equipmentName, checkoutSessionId: s.id, paymentIntentId: s.payment_intent || null, amount: booking.totalAmount, currency: s.currency || 'usd', status: 'paid', createdAt: new Date() });
+      await bookingsCol.updateOne({ _id: booking._id }, { $set: { status: 'confirmed', paymentStatus: 'paid', stripeCheckoutSessionId: s.id, paymentIntentId: s.payment_intent || null, paidAt: new Date(), updatedAt: new Date() } });
+    } else if (['checkout.session.expired', 'checkout.session.async_payment_failed'].includes(event.type)) {
+      await bookingsCol.updateOne({ _id: booking._id, status: 'pending_payment' }, { $set: { status: 'expired', paymentStatus: 'failed', updatedAt: new Date() } });
+    }
+    res.json({ received: true });
+  } catch (e) { console.error(e); res.status(500).json({ message: 'Webhook processing failed' }); }
+});
 app.use(express.json({ limit: '12mb' }));
 
 // ---------- helpers ----------
