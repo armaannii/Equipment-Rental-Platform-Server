@@ -69,7 +69,42 @@ async function availableQty(equipment, start, end, excludeId) {
   const active = overlapping.filter(b => b.status !== 'pending_payment' || !b.expiresAt || new Date(b.expiresAt) > now);
   return { available: equipment.availableQuantity - maxReserved(active, start, end), reserved: maxReserved(active, start, end) };
 }
+async function findUser(payload) {
+  const id = payload.sub;
+  const queries = [];
+  if (id && ObjectId.isValid(id)) queries.push({ _id: new ObjectId(id) });
+  if (id) queries.push({ _id: id });
+  if (payload.email) queries.push({ email: payload.email });
+  for (const q of queries) { const u = await usersCol.findOne(q); if (u) return u; }
+  return null;
+}
+const ROLES = ['customer', 'owner', 'admin'];
+const jwks = () => createRemoteJWKSet(new URL(`${CLIENT_URL}/api/auth/jwks`));
+
+export async function verifyToken(req, res, next) {
+  const h = req.headers.authorization;
+  if (!h?.startsWith('Bearer ')) return res.status(401).json({ message: 'Unauthorized access' });
+  try {
+    const { payload } = await jwtVerify(h.split(' ')[1], jwks());
+    const user = await findUser(payload);
+    req.authUser = {
+      id: user?._id?.toString() || payload.sub, email: user?.email || payload.email,
+      name: user?.name || payload.name || '', image: user?.image || '',
+      role: ROLES.includes(user?.role) ? user.role : 'customer',
+      phone: user?.phone || '', address: user?.address || '',
+    };
+    next();
+  } catch (e) { return res.status(401).json({ message: 'Invalid or expired token' }); }
+}
+const requireRole = (...roles) => (req, res, next) => roles.includes(req.authUser?.role) ? next() : res.status(403).json({ message: 'Forbidden: insufficient permissions' });
+export const verifyCustomer = requireRole('customer');
+export const verifyOwner = requireRole('owner');
+export const verifyAdmin = requireRole('admin');
+const err = (res, code, m) => res.status(code).json({ message: m });
+const validId = (id) => ObjectId.isValid(id);
+
 app.get('/', (req, res) => res.json({ name: 'Equipment Rental Platform API', status: 'ok' }));
+app.use((req, res) => err(res, 404, 'Route not found'));
 
 // ---------- start (skip listen when imported by Vercel) ----------
 const isMain = process.argv[1] && import.meta.url.endsWith(process.argv[1].split('/').pop()) ;
