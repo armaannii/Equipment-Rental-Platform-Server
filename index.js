@@ -110,7 +110,9 @@ app.post(
           { _id: booking._id },
           {
             $set: {
-              status: "confirmed",
+              // Payment is verified, but the owner/admin still confirms the
+              // rental request from their dashboard (see PATCH /bookings/:id/status).
+              status: "pending_approval",
               paymentStatus: "paid",
               stripeCheckoutSessionId: s.id,
               paymentIntentId: s.payment_intent || null,
@@ -201,7 +203,7 @@ async function availableQty(equipment, start, end, excludeId) {
   const overlapping = await bookingsCol
     .find({
       equipmentId: equipment._id,
-      status: { $in: ["confirmed", "active", "pending_payment"] },
+      status: { $in: ["confirmed", "active", "pending_payment", "pending_approval"] },
       startDate: { $lt: end },
       endDate: { $gt: start },
       ...(excludeId ? { _id: { $ne: new ObjectId(excludeId) } } : {}),
@@ -915,9 +917,13 @@ app.get("/bookings/:id", verifyToken, async (req, res) => {
 const TRANSITIONS = {
   confirmed: ["active", "cancelled", "completed"],
   active: ["completed", "cancelled"],
-  pending_payment: ["cancelled"],
+  // "confirmed" from pending_payment is only reachable past the paid-record
+  // guard below (rescues legacy paid bookings stuck before webhook fixes).
+  pending_payment: ["cancelled", "confirmed", "rejected"],
+  pending_approval: ["confirmed", "rejected"],
   completed: [],
   cancelled: [],
+  rejected: [],
   expired: [],
 };
 
@@ -941,12 +947,36 @@ app.patch("/bookings/:id/status", verifyToken, async (req, res) => {
       400,
       "Paid bookings cannot be cancelled online — please contact support for a refund",
     );
-  if (isOwner && !isAdmin && !["active", "completed"].includes(to))
-    return err(res, 403, "Owners can only start/complete rentals");
+  if (
+    isOwner &&
+    !isAdmin &&
+    !["active", "completed", "confirmed", "rejected"].includes(to)
+  )
+    return err(res, 403, "Owners can only confirm/reject/start/complete their rentals");
+  // Confirming a booking requires verified payment — check the payments
+  // collection (written only by the signed Stripe webhook), never trust
+  // client-supplied payment state.
+  let paidRecord = null;
+  if (to === "confirmed") {
+    if (!(isOwner || isAdmin))
+      return err(res, 403, "Only the equipment owner or an admin can confirm a booking");
+    paidRecord = await paymentsCol.findOne({ bookingId: b._id, status: "paid" });
+    if (!paidRecord)
+      return err(res, 400, "Cannot confirm an unpaid booking");
+  }
+  if (to === "rejected" && !(isOwner || isAdmin))
+    return err(res, 403, "Only the equipment owner or an admin can reject a booking");
   if (!TRANSITIONS[b.status]?.includes(to))
     return err(res, 400, `Cannot move ${b.status} -> ${to}`);
   const set = { status: to, updatedAt: new Date() };
+  if (to === "confirmed" && paidRecord) {
+    // Backfill for legacy paid bookings stuck in pending_payment.
+    set.paymentStatus = "paid";
+    if (!b.paidAt) set.paidAt = paidRecord.createdAt || new Date();
+  }
   if (to === "cancelled" && b.status === "pending_payment")
+    set.paymentStatus = "failed";
+  if (to === "rejected" && b.paymentStatus !== "paid")
     set.paymentStatus = "failed";
   await bookingsCol.updateOne({ _id: b._id }, { $set: set });
   res.json({ success: true, status: to });
@@ -1102,8 +1132,9 @@ app.get("/analytics/owner", verifyToken, verifyOwner, async (req, res) => {
     pending,
     rejected,
     totalBookings: bookings.length,
-    pendingRentals: bookings.filter((b) => b.status === "pending_payment")
-      .length,
+    pendingRentals: bookings.filter((b) =>
+      ["pending_payment", "pending_approval"].includes(b.status),
+    ).length,
     activeRentals: bookings.filter((b) => b.status === "active").length,
     completedRentals: bookings.filter((b) => b.status === "completed").length,
     totalEarnings: Math.round((paidAgg[0]?.total || 0) * 100) / 100,
