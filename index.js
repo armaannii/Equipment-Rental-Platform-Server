@@ -72,6 +72,7 @@ app.post(
         process.env.STRIPE_WEBHOOK_SECRET,
       );
     } catch (e) {
+      console.warn("Webhook rejected: invalid Stripe signature");
       return res.status(400).json({ message: "Invalid signature" });
     }
     try {
@@ -79,12 +80,16 @@ app.post(
       if (dup) return res.json({ received: true, duplicate: true });
       const s = event.data.object;
       const bookingId = s.metadata?.bookingId;
-      if (!bookingId || !ObjectId.isValid(bookingId))
+      // Refund events identify the payment by PaymentIntent, not booking
+      // metadata — they must not hit the booking lookup/early return below.
+      const isRefundEvent = ["charge.refunded", "charge.refund.updated"].includes(event.type);
+      if (!isRefundEvent && (!bookingId || !ObjectId.isValid(bookingId)))
         return res.json({ received: true });
-      const booking = await bookingsCol.findOne({
-        _id: new ObjectId(bookingId),
-      });
-      if (!booking) return res.json({ received: true });
+      const booking =
+        bookingId && ObjectId.isValid(bookingId)
+          ? await bookingsCol.findOne({ _id: new ObjectId(bookingId) })
+          : null;
+      if (!isRefundEvent && !booking) return res.json({ received: true });
       if (
         event.type === "checkout.session.completed" &&
         s.payment_status === "paid"
@@ -116,8 +121,11 @@ app.post(
             status: "paid",
             createdAt: new Date(),
           });
-        await bookingsCol.updateOne(
-          { _id: booking._id },
+        // Status-fenced: only bookings still awaiting payment/approval may
+        // transition. A delayed duplicate event must never resurrect a
+        // rejected/cancelled (possibly refunded) booking back to paid.
+        const fenced = await bookingsCol.updateOne(
+          { _id: booking._id, status: { $in: ["pending_payment", "pending_approval"] } },
           {
             $set: {
               // Payment is verified, but the owner/admin still confirms the
@@ -126,11 +134,17 @@ app.post(
               paymentStatus: "paid",
               stripeCheckoutSessionId: s.id,
               paymentIntentId: s.payment_intent || null,
-              paidAt: new Date(),
+              // Preserve the first verified-payment time on duplicate events:
+              // the owner-confirmation deadline is derived from paidAt.
+              ...(booking.status === "pending_payment" ? { paidAt: new Date() } : {}),
               updatedAt: new Date(),
             },
           },
         );
+        if (!fenced.matchedCount)
+          console.warn(
+            `Webhook for booking ${booking._id} ignored for status transition (current status: ${booking.status}) — possible delayed/duplicate event after reject/cancel/refund`,
+          );
       } else if (
         [
           "checkout.session.expired",
@@ -147,6 +161,47 @@ app.post(
             },
           },
         );
+      } else if (
+        ["charge.refunded", "charge.refund.updated"].includes(event.type)
+      ) {
+        // Financial source of truth for refunds: reconcile our payment +
+        // booking paymentStatus from Stripe's refund status. Never downgrade
+        // an already-succeeded refund on out-of-order delivery.
+        const refundObj =
+          event.type === "charge.refunded"
+            ? s.refunds?.data?.find((r) => r.payment_intent) || s.refunds?.data?.[0]
+            : s;
+        const pi = refundObj?.payment_intent || s.payment_intent;
+        const p = pi ? await paymentsCol.findOne({ paymentIntentId: pi }) : null;
+        if (p && refundObj) {
+          const mapped = mapRefundStatus(refundObj.status);
+          if (!(p.refundStatus === "succeeded" && mapped !== "succeeded")) {
+            const setP = {
+              refundId: refundObj.id || p.refundId || "",
+              refundStatus: mapped,
+              updatedAt: new Date(),
+            };
+            if (mapped === "succeeded") {
+              setP.status = "refunded";
+              setP.refundedAt = p.refundedAt || new Date();
+            }
+            await paymentsCol.updateOne({ _id: p._id }, { $set: setP });
+            await bookingsCol.updateOne(
+              { _id: p.bookingId },
+              {
+                $set: {
+                  paymentStatus:
+                    mapped === "succeeded"
+                      ? "refunded"
+                      : mapped === "pending"
+                        ? "refund_pending"
+                        : "paid",
+                  updatedAt: new Date(),
+                },
+              },
+            );
+          }
+        }
       }
       // Mark processed only AFTER successful handling, so a failure above
       // still allows Stripe's retry to re-attempt the confirmation.
@@ -206,18 +261,21 @@ function maxReserved(bookings, start, end) {
   return mx;
 }
 
-async function availableQty(equipment, start, end, excludeId) {
+async function availableQty(equipment, start, end, excludeId, session = null) {
   const now = new Date();
   const overlapping = await bookingsCol
-    .find({
-      equipmentId: equipment._id,
-      status: {
-        $in: ["confirmed", "active", "pending_payment", "pending_approval"],
+    .find(
+      {
+        equipmentId: equipment._id,
+        status: {
+          $in: ["confirmed", "active", "pending_payment", "pending_approval"],
+        },
+        startDate: { $lt: end },
+        endDate: { $gt: start },
+        ...(excludeId ? { _id: { $ne: new ObjectId(excludeId) } } : {}),
       },
-      startDate: { $lt: end },
-      endDate: { $gt: start },
-      ...(excludeId ? { _id: { $ne: new ObjectId(excludeId) } } : {}),
-    })
+      session ? { session } : undefined,
+    )
     .toArray();
   const active = overlapping.filter(
     (b) =>
@@ -339,7 +397,7 @@ app.patch("/users/:id/role", verifyToken, verifyAdmin, async (req, res) => {
 });
 
 // ---------- image upload (ImageBB, key stays on server) ----------
-app.post("/uploads/image", verifyToken, async (req, res) => {
+app.post("/uploads/image", verifyToken, requireRole("owner", "admin"), async (req, res) => {
   const { imageBase64, name } = req.body;
   if (!imageBase64) return err(res, 400, "imageBase64 required");
   if (!process.env.IMGBB_API_KEY)
@@ -632,6 +690,12 @@ app.delete(
     if (!existing) return err(res, 404, "Equipment not found");
     if (req.authUser.role !== "admin" && existing.ownerId !== req.authUser.id)
       return err(res, 403, "Forbidden");
+    const liveBookings = await bookingsCol.countDocuments({
+      equipmentId: existing._id,
+      status: { $in: ["pending_payment", "pending_approval", "confirmed", "active"] },
+    });
+    if (liveBookings > 0)
+      return err(res, 409, "Equipment has upcoming or active bookings and cannot be deleted");
     await equipmentCol.deleteOne({ _id: existing._id });
     res.json({ success: true });
   },
@@ -718,7 +782,8 @@ app.get("/equipment/:id/availability", async (req, res) => {
     return err(res, 400, "Invalid availability query");
   const eq = await equipmentCol.findOne({ _id: new ObjectId(req.params.id) });
   if (!eq) return err(res, 404, "Equipment not found");
-  await expireStale();
+  // Public endpoint: only expire unpaid holds here — never trigger Stripe refund calls unauthenticated.
+  await expireStale(false);
   const { available } = await availableQty(
     eq,
     normDay(startDate),
@@ -730,13 +795,71 @@ app.get("/equipment/:id/availability", async (req, res) => {
   });
 });
 
-async function expireStale() {
+async function expireStale(includeRefunds = true) {
+  const now = new Date();
   await bookingsCol
     .updateMany(
-      { status: "pending_payment", expiresAt: { $lt: new Date() } },
-      { $set: { status: "expired", updatedAt: new Date() } },
+      { status: "pending_payment", expiresAt: { $lt: now } },
+      { $set: { status: "expired", updatedAt: now } },
     )
     .catch(() => {});
+  if (!includeRefunds) return;
+  // Reconcile bookings whose refund is still pending (e.g. the refund webhook
+  // was missed): ask Stripe for the refund's real status and settle accordingly.
+  try {
+    const refundPending = await bookingsCol
+      .find({ paymentStatus: "refund_pending" })
+      .limit(20)
+      .toArray();
+    for (const b of refundPending) {
+      const p = await paymentsCol.findOne({ bookingId: b._id });
+      if (!p?.refundId || !stripe) continue;
+      try {
+        const refund = await stripe.refunds.retrieve(p.refundId);
+        const mapped = await persistRefund(p, refund, p.refundReason || "");
+        await bookingsCol.updateOne(
+          { _id: b._id },
+          {
+            $set: {
+              paymentStatus: mapped === "succeeded" ? "refunded" : mapped === "pending" ? "refund_pending" : "paid",
+              updatedAt: new Date(),
+            },
+          },
+        );
+        if (mapped === "succeeded") console.log(`Refund reconciled (succeeded) for booking ${b._id}`);
+      } catch (e) {
+        console.error(`Refund reconciliation failed for booking ${b._id}: ${e.message}`);
+      }
+    }
+  } catch {
+    /* reconciliation is best-effort */
+  }
+  // Owner-no-response timeout: paid bookings still awaiting owner approval at
+  // min(paidAt + 24h, rental start) are auto-cancelled WITH a Stripe refund.
+  // Failures leave the booking untouched (retryable on the next sweep).
+  let overdue = [];
+  try {
+    overdue = await bookingsCol.find({ status: "pending_approval" }).toArray();
+  } catch {
+    return;
+  }
+  for (const b of overdue) {
+    const paidAt = b.paidAt ? new Date(b.paidAt) : new Date(b.createdAt);
+    const startMs = new Date(b.startDate).getTime();
+    const deadline = Math.min(paidAt.getTime() + 24 * 3600 * 1000, startMs);
+    if (!Number.isFinite(deadline) || now.getTime() < deadline) continue;
+    const claim = await claimBookingTransition(b).catch(() => null);
+    if (!claim) continue;
+    try {
+      await refundAndTransition(b, "cancelled", "owner_timeout", claim);
+      console.log(`Owner-timeout auto-cancel + refund for booking ${b._id}`);
+    } catch (e) {
+      await releaseClaim(b._id, claim);
+      console.error(
+        `Owner-timeout refund failed for booking ${b._id} (will retry next sweep): ${e.message}`,
+      );
+    }
+  }
 }
 
 app.post("/bookings", verifyToken, verifyRenter, async (req, res) => {
@@ -805,7 +928,7 @@ app.post("/bookings", verifyToken, verifyRenter, async (req, res) => {
     const session = client.startSession();
     await session.withTransaction(async () => {
       const fresh = await equipmentCol.findOne({ _id: eq._id }, { session });
-      const { available: av2 } = await availableQty(fresh, start, end);
+      const { available: av2 } = await availableQty(fresh, start, end, null, session);
       if (qty > av2) throw new Error("INSUFFICIENT");
       const r = await bookingsCol.insertOne(doc, { session });
       insertedId = r.insertedId;
@@ -914,13 +1037,145 @@ app.get("/bookings/:id", verifyToken, async (req, res) => {
   res.json(b);
 });
 
+// ---------- refunds & transition locking ----------
+// A booking claim (transitioningAt) serializes confirm vs reject/cancel vs
+// the owner-timeout sweep, so a refund can never race a confirmation.
+async function claimBookingTransition(b) {
+  const ts = new Date();
+  const staleBefore = new Date(Date.now() - 300000);
+  const r = await bookingsCol.updateOne(
+    {
+      _id: b._id,
+      status: b.status,
+      $or: [
+        { transitioningAt: { $exists: false } },
+        { transitioningAt: { $lt: staleBefore } },
+      ],
+    },
+    { $set: { transitioningAt: ts, updatedAt: ts } },
+  );
+  return r.matchedCount ? ts : null;
+}
+
+async function releaseClaim(id, ts) {
+  await bookingsCol
+    .updateOne({ _id: id, transitioningAt: ts }, { $unset: { transitioningAt: "" } })
+    .catch(() => {});
+}
+
+function httpError(status, message) {
+  const e = new Error(message);
+  e.status = status;
+  return e;
+}
+
+function mapRefundStatus(stripeStatus) {
+  return stripeStatus === "succeeded"
+    ? "succeeded"
+    : stripeStatus === "pending"
+      ? "pending"
+      : "failed";
+}
+
+async function persistRefund(payment, refund, reason, attempts) {
+  const status = mapRefundStatus(refund.status);
+  const set = {
+    refundId: refund.id || payment.refundId || "",
+    refundStatus: status,
+    refundReason: reason || payment.refundReason || "",
+    updatedAt: new Date(),
+  };
+  if (attempts != null) set.refundAttempts = attempts;
+  if (status === "succeeded") {
+    set.status = "refunded";
+    set.refundedAt = payment.refundedAt || new Date();
+  }
+  await paymentsCol.updateOne({ _id: payment._id }, { $set: set });
+  return status;
+}
+
+// Issues (or reconciles) the full Stripe refund for a booking's verified
+// payment. Returns { outcome: "succeeded" | "pending", payment }.
+// Throws httpError(502) when Stripe rejects/fails — callers must then leave
+// the booking status unchanged so the operation can be retried.
+async function refundBookingPayment(booking, reason) {
+  if (!stripe) throw httpError(503, "Stripe is not configured on the server");
+  const p = await paymentsCol.findOne({ bookingId: booking._id });
+  if (!p || !p.paymentIntentId)
+    throw httpError(400, "No verified Stripe payment found for this booking to refund");
+  if (p.refundStatus === "succeeded" || p.status === "refunded")
+    return { outcome: "succeeded", payment: p, already: true };
+
+  // A refund is already in flight: reconcile its real status instead of
+  // issuing a second one.
+  if (p.refundId && p.refundStatus === "pending") {
+    try {
+      const existing = await stripe.refunds.retrieve(p.refundId);
+      const status = await persistRefund(p, existing, reason);
+      return { outcome: status === "succeeded" ? "succeeded" : "pending", payment: p };
+    } catch {
+      return { outcome: "pending", payment: p };
+    }
+  }
+
+  const attempts = (p.refundAttempts || 0) + 1;
+  let refund;
+  try {
+    refund = await stripe.refunds.create(
+      {
+        payment_intent: p.paymentIntentId,
+        metadata: { bookingId: String(booking._id), reason: reason || "" },
+      },
+      { idempotencyKey: `refund_${booking._id}_${attempts}` },
+    );
+  } catch (e) {
+    await paymentsCol
+      .updateOne(
+        { _id: p._id },
+        {
+          $set: {
+            refundStatus: "failed",
+            refundAttempts: attempts,
+            refundReason: reason || "",
+            updatedAt: new Date(),
+          },
+        },
+      )
+      .catch(() => {});
+    throw httpError(502, `Stripe refund failed: ${e.message}`);
+  }
+  const status = await persistRefund(p, refund, reason, attempts);
+  if (status === "failed")
+    throw httpError(502, "Stripe refund failed — please retry");
+  return { outcome: status, payment: p };
+}
+
+// Refund FIRST (verified by Stripe), then transition — both under the claim
+// lock, with a status-fenced update as the final guard.
+async function refundAndTransition(booking, to, reason, claimTs) {
+  const outcome = await refundBookingPayment(booking, reason);
+  const paymentStatus =
+    outcome.outcome === "succeeded"
+      ? "refunded"
+      : outcome.outcome === "pending"
+        ? "refund_pending"
+        : booking.paymentStatus;
+  const r = await bookingsCol.updateOne(
+    { _id: booking._id, status: booking.status, transitioningAt: claimTs },
+    {
+      $set: { status: to, paymentStatus, updatedAt: new Date() },
+      $unset: { transitioningAt: "" },
+    },
+  );
+  if (!r.matchedCount) throw httpError(409, "Booking was already updated by another request");
+  return outcome;
+}
+
 const TRANSITIONS = {
   confirmed: ["active", "cancelled", "completed"],
   active: ["completed", "cancelled"],
-  // "confirmed" from pending_payment is only reachable past the paid-record
-  // guard below (rescues legacy paid bookings stuck before webhook fixes).
-  pending_payment: ["cancelled", "confirmed", "rejected"],
-  pending_approval: ["confirmed", "rejected"],
+  pending_payment: ["cancelled", "rejected"],
+  pending_approval: ["confirmed", "rejected", "cancelled"],
   completed: [],
   cancelled: [],
   rejected: [],
@@ -929,7 +1184,10 @@ const TRANSITIONS = {
 
 app.patch("/bookings/:id/status", verifyToken, async (req, res) => {
   if (!validId(req.params.id)) return err(res, 404, "Booking not found");
-  const b = await bookingsCol.findOne({ _id: new ObjectId(req.params.id) });
+  // Run the lazy sweep first so an overdue pending_approval booking is
+  // auto-cancelled/refunded before any manual action is evaluated.
+  await expireStale().catch(() => {});
+  let b = await bookingsCol.findOne({ _id: new ObjectId(req.params.id) });
   if (!b) return err(res, 404, "Booking not found");
   const to = req.body.status;
   const isCustomer = b.customerId === req.authUser.id,
@@ -938,15 +1196,6 @@ app.patch("/bookings/:id/status", verifyToken, async (req, res) => {
   if (!(isCustomer || isOwner || isAdmin)) return err(res, 403, "Forbidden");
   if (isCustomer && !isAdmin && to !== "cancelled")
     return err(res, 403, "Customers can only cancel bookings");
-  // No online refund flow: a paid booking cannot be silently cancelled
-  // (that would keep the payment record "paid" with no rental). Admins
-  // handling a refund manually may still cancel it.
-  if (to === "cancelled" && b.paymentStatus === "paid" && !isAdmin)
-    return err(
-      res,
-      400,
-      "Paid bookings cannot be cancelled online — please contact support for a refund",
-    );
   if (
     isOwner &&
     !isAdmin &&
@@ -957,43 +1206,132 @@ app.patch("/bookings/:id/status", verifyToken, async (req, res) => {
       403,
       "Owners can only confirm/reject/start/complete their rentals",
     );
-  // Confirming a booking requires verified payment — check the payments
-  // collection (written only by the signed Stripe webhook), never trust
-  // client-supplied payment state.
-  let paidRecord = null;
-  if (to === "confirmed") {
-    if (!(isOwner || isAdmin))
-      return err(
-        res,
-        403,
-        "Only the equipment owner or an admin can confirm a booking",
-      );
-    paidRecord = await paymentsCol.findOne({
-      bookingId: b._id,
-      status: "paid",
-    });
-    if (!paidRecord) return err(res, 400, "Cannot confirm an unpaid booking");
-  }
+  if (to === "confirmed" && !(isOwner || isAdmin))
+    return err(
+      res,
+      403,
+      "Only the equipment owner or an admin can confirm a booking",
+    );
   if (to === "rejected" && !(isOwner || isAdmin))
     return err(
       res,
       403,
       "Only the equipment owner or an admin can reject a booking",
     );
+  // Customers may cancel only before confirmation (pending_payment or
+  // paid-but-awaiting-approval, the latter via automatic Stripe refund).
+  if (
+    isCustomer &&
+    !isAdmin &&
+    to === "cancelled" &&
+    !["pending_payment", "pending_approval"].includes(b.status)
+  )
+    return err(
+      res,
+      403,
+      "A confirmed booking cannot be cancelled online — please contact the owner or support",
+    );
   if (!TRANSITIONS[b.status]?.includes(to))
     return err(res, 400, `Cannot move ${b.status} -> ${to}`);
-  const set = { status: to, updatedAt: new Date() };
-  if (to === "confirmed" && paidRecord) {
-    // Backfill for legacy paid bookings stuck in pending_payment.
-    set.paymentStatus = "paid";
-    if (!b.paidAt) set.paidAt = paidRecord.createdAt || new Date();
+
+  const claim = await claimBookingTransition(b);
+  if (!claim)
+    return err(res, 409, "This booking is already being updated — please retry");
+
+  try {
+    // ---- Confirm: verified payment + availability recheck, then (when the
+    // deployment supports transactions) an atomic recheck-and-update.
+    if (to === "confirmed") {
+      const paidRecord = await paymentsCol.findOne({
+        bookingId: b._id,
+        status: "paid",
+      });
+      if (!paidRecord) throw httpError(400, "Cannot confirm an unpaid booking");
+      if (paidRecord.refundStatus === "pending" || paidRecord.refundStatus === "succeeded")
+        throw httpError(400, "Cannot confirm a booking whose payment is being refunded");
+      const eq = await equipmentCol.findOne({ _id: b.equipmentId });
+      if (!eq) throw httpError(409, "Equipment no longer exists");
+      const start = normDay(b.startDate);
+      const end = normDay(b.endDate);
+      const conflict = () =>
+        httpError(409, "Not enough equipment available for these dates — another booking has reserved the stock");
+      let done = false;
+      const session = client.startSession();
+      try {
+        await session.withTransaction(async () => {
+          const freshEq = await equipmentCol.findOne({ _id: eq._id }, { session });
+          const { available } = await availableQty(freshEq, start, end, String(b._id), session);
+          if (b.quantity > available) throw conflict();
+          const upd = await bookingsCol.updateOne(
+            { _id: b._id, status: "pending_approval", transitioningAt: claim },
+            {
+              $set: { status: "confirmed", paymentStatus: "paid", confirmedAt: new Date(), updatedAt: new Date() },
+              $unset: { transitioningAt: "" },
+            },
+            { session },
+          );
+          if (!upd.matchedCount) throw conflict();
+        });
+        done = true;
+      } catch (e) {
+        if (e.status === 409) throw e;
+        // Standalone MongoDB (no transaction support): fall through to the
+        // sequential recheck + status-fenced update below.
+        console.warn(`Confirm transaction unavailable (${e.message}) — falling back to sequential check`);
+      } finally {
+        await session.endSession().catch(() => {});
+      }
+      if (!done) {
+        const { available } = await availableQty(eq, start, end, String(b._id));
+        if (b.quantity > available) throw conflict();
+        const upd = await bookingsCol.updateOne(
+          { _id: b._id, status: b.status, transitioningAt: claim },
+          {
+            $set: { status: "confirmed", paymentStatus: "paid", confirmedAt: new Date(), updatedAt: new Date() },
+            $unset: { transitioningAt: "" },
+          },
+        );
+        if (!upd.matchedCount) throw conflict();
+      }
+      return res.json({ success: true, status: to, refundStatus: null });
+    }
+
+    // ---- Reject / Cancel: refund FIRST when a verified payment exists;
+    // a Stripe failure throws and leaves the booking untouched (retryable).
+    if (to === "rejected" || to === "cancelled") {
+      const paidRecord = await paymentsCol.findOne({ bookingId: b._id, status: "paid" });
+      let refundStatus = null;
+      if (paidRecord) {
+        const reason =
+          to === "rejected" ? "booking_rejected" : isCustomer && !isAdmin ? "customer_cancelled" : "booking_cancelled";
+        const outcome = await refundAndTransition(b, to, reason, claim);
+        refundStatus = outcome.outcome;
+      } else {
+        const upd = await bookingsCol.updateOne(
+          { _id: b._id, status: b.status, transitioningAt: claim },
+          {
+            $set: { status: to, paymentStatus: "failed", updatedAt: new Date() },
+            $unset: { transitioningAt: "" },
+          },
+        );
+        if (!upd.matchedCount) throw httpError(409, "Booking was already updated by another request");
+        refundStatus = "failed";
+      }
+      return res.json({ success: true, status: to, refundStatus });
+    }
+
+    // ---- Start / Complete: simple status-fenced transition.
+    const upd = await bookingsCol.updateOne(
+      { _id: b._id, status: b.status, transitioningAt: claim },
+      { $set: { status: to, updatedAt: new Date() }, $unset: { transitioningAt: "" } },
+    );
+    if (!upd.matchedCount) throw httpError(409, "Booking was already updated by another request");
+    return res.json({ success: true, status: to, refundStatus: null });
+  } catch (e) {
+    await releaseClaim(b._id, claim);
+    if (e.status) return err(res, e.status, e.message);
+    throw e;
   }
-  if (to === "cancelled" && b.status === "pending_payment")
-    set.paymentStatus = "failed";
-  if (to === "rejected" && b.paymentStatus !== "paid")
-    set.paymentStatus = "failed";
-  await bookingsCol.updateOne({ _id: b._id }, { $set: set });
-  res.json({ success: true, status: to });
 });
 
 app.get("/payments", verifyToken, verifyRenter, async (req, res) =>
@@ -1296,10 +1634,6 @@ app.get("/event-info/:eventId", async (req, res) => {
   if (!validId(req.params.eventId)) return err(res, 404, "Event not found");
   res.send(await eventInfo.findOne({ _id: new ObjectId(req.params.eventId) }));
 });
-
-app.post("/event-info", verifyToken, async (req, res) =>
-  res.send(await eventInfo.insertOne(req.body)),
-);
 
 app.use((req, res) => err(res, 404, "Route not found"));
 
