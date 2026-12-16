@@ -5,8 +5,6 @@ import "dotenv/config";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import Stripe from "stripe";
 
-
-
 const app = express();
 const port = process.env.PORT || 5000;
 const CLIENT_URL = (process.env.CLIENT_URL || "http://localhost:3000").replace(
@@ -16,6 +14,18 @@ const CLIENT_URL = (process.env.CLIENT_URL || "http://localhost:3000").replace(
 const stripe = process.env.STRIPE_SECRET_KEY
   ? new Stripe(process.env.STRIPE_SECRET_KEY)
   : null;
+if (stripe) {
+  const stripeMode = process.env.STRIPE_SECRET_KEY.startsWith("sk_live_")
+    ? "LIVE"
+    : process.env.STRIPE_SECRET_KEY.startsWith("sk_test_")
+      ? "TEST"
+      : "UNKNOWN";
+  console.log(`Stripe mode: ${stripeMode}`);
+} else {
+  console.warn(
+    "Stripe not configured (STRIPE_SECRET_KEY missing) — payments disabled",
+  );
+}
 
 app.use(
   cors({ origin: [CLIENT_URL, "http://localhost:3000"], credentials: true }),
@@ -102,7 +112,7 @@ app.post(
             checkoutSessionId: s.id,
             paymentIntentId: s.payment_intent || null,
             amount: booking.totalAmount,
-            currency: s.currency || "usd",
+            currency: s.currency || "bdt",
             status: "paid",
             createdAt: new Date(),
           });
@@ -156,8 +166,6 @@ app.post(
 );
 app.use(express.json({ limit: "12mb" }));
 
-
-
 // ---------- helpers ----------
 
 const DAY = 86400000;
@@ -203,7 +211,9 @@ async function availableQty(equipment, start, end, excludeId) {
   const overlapping = await bookingsCol
     .find({
       equipmentId: equipment._id,
-      status: { $in: ["confirmed", "active", "pending_payment", "pending_approval"] },
+      status: {
+        $in: ["confirmed", "active", "pending_payment", "pending_approval"],
+      },
       startDate: { $lt: end },
       endDate: { $gt: start },
       ...(excludeId ? { _id: { $ne: new ObjectId(excludeId) } } : {}),
@@ -274,8 +284,6 @@ export const verifyAdmin = requireRole("admin");
 const err = (res, code, m) => res.status(code).json({ message: m });
 const validId = (id) => ObjectId.isValid(id);
 
-
-
 // ---------- users ----------
 app.get("/users/me", verifyToken, (req, res) => res.json(req.authUser));
 
@@ -330,8 +338,6 @@ app.patch("/users/:id/role", verifyToken, verifyAdmin, async (req, res) => {
     : err(res, 404, "User not found");
 });
 
-
-
 // ---------- image upload (ImageBB, key stays on server) ----------
 app.post("/uploads/image", verifyToken, async (req, res) => {
   const { imageBase64, name } = req.body;
@@ -357,8 +363,6 @@ app.post("/uploads/image", verifyToken, async (req, res) => {
     err(res, 502, "Image upload failed");
   }
 });
-
-
 
 // ---------- equipment ----------
 const CATEGORIES = [
@@ -658,8 +662,6 @@ app.patch(
   approveHandler("rejected"),
 );
 
-
-
 // ---------- favorites ----------
 app.get("/favorites", verifyToken, verifyRenter, async (req, res) => {
   const favs = await favoritesCol.find({ userId: req.authUser.id }).toArray();
@@ -708,8 +710,6 @@ app.delete(
       : err(res, 404, "Favorite not found");
   },
 );
-
-
 
 // ---------- bookings + payments ----------
 app.get("/equipment/:id/availability", async (req, res) => {
@@ -843,7 +843,9 @@ app.post("/bookings", verifyToken, verifyRenter, async (req, res) => {
       line_items: [
         {
           price_data: {
-            currency: "usd",
+            // BDT: Stripe's smallest-unit exponent for BDT is 2, so the
+            // unit_amount = totalAmount * 100 conversion below stays correct.
+            currency: "bdt",
             product_data: { name: `${eq.name} (${qty} × ${eq.rentalType})` },
             unit_amount: Math.round(totalAmount * 100),
           },
@@ -860,16 +862,14 @@ app.post("/bookings", verifyToken, verifyRenter, async (req, res) => {
       { _id: insertedId },
       { $set: { stripeCheckoutSessionId: session.id } },
     );
-    res
-      .status(201)
-      .json({
-        bookingId: insertedId,
-        url: session.url,
-        totalAmount,
-        rentalDays: days,
-        rentalUnits: units,
-        reservationStrategy: usedTx ? "transaction" : "revalidate-after-insert",
-      });
+    res.status(201).json({
+      bookingId: insertedId,
+      url: session.url,
+      totalAmount,
+      rentalDays: days,
+      rentalUnits: units,
+      reservationStrategy: usedTx ? "transaction" : "revalidate-after-insert",
+    });
   } catch (e) {
     await bookingsCol.deleteOne({ _id: insertedId });
     console.error(e);
@@ -952,20 +952,34 @@ app.patch("/bookings/:id/status", verifyToken, async (req, res) => {
     !isAdmin &&
     !["active", "completed", "confirmed", "rejected"].includes(to)
   )
-    return err(res, 403, "Owners can only confirm/reject/start/complete their rentals");
+    return err(
+      res,
+      403,
+      "Owners can only confirm/reject/start/complete their rentals",
+    );
   // Confirming a booking requires verified payment — check the payments
   // collection (written only by the signed Stripe webhook), never trust
   // client-supplied payment state.
   let paidRecord = null;
   if (to === "confirmed") {
     if (!(isOwner || isAdmin))
-      return err(res, 403, "Only the equipment owner or an admin can confirm a booking");
-    paidRecord = await paymentsCol.findOne({ bookingId: b._id, status: "paid" });
-    if (!paidRecord)
-      return err(res, 400, "Cannot confirm an unpaid booking");
+      return err(
+        res,
+        403,
+        "Only the equipment owner or an admin can confirm a booking",
+      );
+    paidRecord = await paymentsCol.findOne({
+      bookingId: b._id,
+      status: "paid",
+    });
+    if (!paidRecord) return err(res, 400, "Cannot confirm an unpaid booking");
   }
   if (to === "rejected" && !(isOwner || isAdmin))
-    return err(res, 403, "Only the equipment owner or an admin can reject a booking");
+    return err(
+      res,
+      403,
+      "Only the equipment owner or an admin can reject a booking",
+    );
   if (!TRANSITIONS[b.status]?.includes(to))
     return err(res, 400, `Cannot move ${b.status} -> ${to}`);
   const set = { status: to, updatedAt: new Date() };
@@ -1013,6 +1027,78 @@ app.get("/payments/booking/:bookingId", verifyToken, async (req, res) => {
   res.json({ booking: b, payment: p });
 });
 
+// Payment-status polling for the success page: resolves a Stripe Checkout
+// session to ITS booking, but only ever returns bookings the caller owns
+// (customer) or administers — the session id alone grants nothing.
+app.get(
+  "/payments/status-by-session/:sessionId",
+  verifyToken,
+  async (req, res) => {
+    const sessionId = String(req.params.sessionId || "");
+    if (!sessionId || sessionId.length > 200)
+      return err(res, 400, "Invalid checkout session");
+
+    const b = await bookingsCol.findOne({ stripeCheckoutSessionId: sessionId });
+    if (!b) return err(res, 404, "Booking not found for this checkout session");
+    if (!(req.authUser.role === "admin" || b.customerId === req.authUser.id))
+      return err(res, 403, "Forbidden");
+    
+    res.json({
+      bookingId: b._id,
+      bookingStatus: b.status,
+      paymentStatus: b.paymentStatus,
+    });
+  },
+);
+
+// Payment receipt: built ONLY from the verified MongoDB payment record
+// (written by the signed webhook). No paid record -> no receipt (404).
+app.get("/payments/receipt/:bookingId", verifyToken, async (req, res) => {
+  if (!validId(req.params.bookingId)) return err(res, 404, "Not found");
+  const b = await bookingsCol.findOne({
+    _id: new ObjectId(req.params.bookingId),
+  });
+  if (
+    !b ||
+    !(
+      req.authUser.role === "admin" ||
+      b.customerId === req.authUser.id ||
+      b.ownerId === req.authUser.id
+    )
+  )
+    return err(res, 403, "Forbidden");
+
+  const p = await paymentsCol.findOne({ bookingId: b._id, status: "paid" });
+  if (!p) return err(res, 404, "No verified payment found for this booking");
+
+  const equipment = await equipmentCol
+    .findOne({ _id: b.equipmentId }, { projection: { image: 1 } })
+    .catch(() => null);
+  res.json({
+    receiptId: p._id,
+    bookingId: b._id,
+    paymentId: p._id,
+    equipmentName: b.equipmentName,
+    equipmentImage: equipment?.image || "",
+    customerName: b.customerName || "",
+    customerEmail: b.customerEmail || "",
+    contactNumber: b.contactNumber || "",
+    deliveryAddress: b.deliveryAddress || "",
+    startDate: b.startDate,
+    endDate: b.endDate,
+    rentalDays: b.rentalDays ?? null,
+    rentalType: b.rentalType || "",
+    quantity: b.quantity,
+    paymentDate: p.createdAt,
+    paymentMethod: "Stripe",
+    transactionId: p.checkoutSessionId || "",
+    paymentIntentId: p.paymentIntentId || "",
+    totalAmount: p.amount,
+    currency: p.currency || "bdt",
+    paymentStatus: "paid",
+    bookingStatus: b.status,
+  });
+});
 
 
 // ---------- analytics ----------
@@ -1143,32 +1229,28 @@ app.get("/analytics/owner", verifyToken, verifyOwner, async (req, res) => {
   });
 });
 
-app.get(
-  "/analytics/customer",
-  verifyToken,
-  verifyRenter,
-  async (req, res) => {
-    const bookings = await bookingsCol
-      .find({ customerId: req.authUser.id })
-      .toArray();
-    const favs = await favoritesCol.countDocuments({ userId: req.authUser.id });
-    res.json({
-      totalRentals: bookings.length,
-      activeRentals: bookings.filter((b) =>
-        ["confirmed", "active"].includes(b.status),
-      ).length,
-      completedRentals: bookings.filter((b) => b.status === "completed").length,
-      totalSpent:
-        Math.round(
-          bookings
-            .filter((b) => b.paymentStatus === "paid")
-            .reduce((s, b) => s + Number(b.totalAmount || 0), 0) * 100,
-        ) / 100,
-      favorites: favs,
-      monthly: monthlySeries(bookings),
-    });
-  },
-);
+app.get("/analytics/customer", verifyToken, verifyRenter, async (req, res) => {
+  const bookings = await bookingsCol
+    .find({ customerId: req.authUser.id })
+    .toArray();
+  const favs = await favoritesCol.countDocuments({ userId: req.authUser.id });
+  res.json({
+    totalRentals: bookings.length,
+    activeRentals: bookings.filter((b) =>
+      ["confirmed", "active"].includes(b.status),
+    ).length,
+    completedRentals: bookings.filter((b) => b.status === "completed").length,
+    totalSpent:
+      Math.round(
+        bookings
+          .filter((b) => b.paymentStatus === "paid")
+          .reduce((s, b) => s + Number(b.totalAmount || 0), 0) * 100,
+      ) / 100,
+    favorites: favs,
+    monthly: monthlySeries(bookings),
+  });
+});
+
 
 // ---------- contact messages (public form on the Contact page) ----------
 app.post("/contact", async (req, res) => {
@@ -1180,7 +1262,9 @@ app.post("/contact", async (req, res) => {
   const doc = {
     name: String(name).trim().slice(0, 120),
     email: String(email).trim().slice(0, 160),
-    subject: String(subject || "").trim().slice(0, 200),
+    subject: String(subject || "")
+      .trim()
+      .slice(0, 200),
     message: String(message).trim().slice(0, 4000),
     createdAt: new Date(),
   };
@@ -1203,7 +1287,6 @@ app.get("/", (req, res) =>
 // (catch-all 404 is registered after the legacy routes below)
 
 
-
 // ---------- legacy event endpoints (preserved) ----------
 app.get("/event-info", async (req, res) =>
   res.send(await eventInfo.find({}).toArray()),
@@ -1219,8 +1302,6 @@ app.post("/event-info", verifyToken, async (req, res) =>
 );
 
 app.use((req, res) => err(res, 404, "Route not found"));
-
-
 
 // ---------- start (skip listen when imported by Vercel) ----------
 const isMain =

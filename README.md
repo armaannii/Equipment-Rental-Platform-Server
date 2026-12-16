@@ -14,8 +14,8 @@ Vercel: `vercel.json` routes all requests to `index.js`; the app does not call `
 MONGODB_URL=
 CLIENT_URL=http://localhost:3000
 PORT=5000
-STRIPE_SECRET_KEY=
-STRIPE_WEBHOOK_SECRET=        # from `stripe listen` locally / dashboard in production
+STRIPE_SECRET_KEY=sk_test_... # PILOT: test mode only (no real charges)
+STRIPE_WEBHOOK_SECRET=whsec_... # from `stripe listen` locally / TEST-mode dashboard endpoint when deployed
 IMGBB_API_KEY=                # ImageBB (server-side only)
 DB_NAME=TumiAmiAmra           # optional, shared with Better Auth
 ```
@@ -38,7 +38,12 @@ Better Auth (in the client repo) issues JWTs (`jwt()` plugin). `verifyToken` ver
 Half-open UTC date intervals `[start, end)`. `days=ceil((end-start)/86400000)` (min 1); Daily=days, Weekly=ceil(days/7), Monthly=ceil(days/30); total = price × units × quantity recomputed from the equipment document. Availability: sweep-line maximum concurrently-reserved quantity over overlapping `confirmed/active/pending_payment(unexpired)` bookings; `available = availableQuantity − maxReserved`. Reservation safety: MongoDB transaction when available (Atlas/replica set), otherwise insert + re-validate with rollback. Expired/failed checkouts release holds (`expired`/`failed`).
 
 ## Booking/payment statuses
-Bookings: `pending_payment → confirmed → active → completed`, plus `cancelled`, `expired` (enforced via transition table). Payments: `unpaid | paid | failed | refunded`.
+Bookings: `pending_payment → (webhook-verified payment) → pending_approval → confirmed → active → completed`, plus `rejected`, `cancelled`, `expired` (enforced via transition table; confirming requires a paid record in `payments`). Payments: `unpaid | paid | failed | refunded`.
+
+## Stripe test mode (pilot) & going live
+
+- **Pilot:** use only `sk_test_…` keys. Locally, run `stripe login` then `stripe listen --forward-to localhost:5000/payments/webhook` (keep it running while testing) and put its printed `whsec_…` in `.env`. Pay with card `4242 4242 4242 4242`, any future expiry, any 3-digit CVC — no real money moves. The server logs `Stripe mode: TEST` at startup.
+- **Going live (checklist, no code changes):** replace with `sk_live_…`, create a *live* webhook endpoint (`https://<domain>/payments/webhook`, events `checkout.session.completed` + `checkout.session.expired`) and use its `whsec_…`, redeploy, remove the test-card hint in the booking modal, and smoke-test one small real payment + refund.
 
 ## Collections
 `user/session/account/verification` (Better Auth), `equipment`, `favorites` (unique userId+equipmentId), `bookings`, `payments` (unique checkoutSessionId), `processedStripeEvents` (unique eventId), legacy `event-info`, `joined-user`.
